@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -15,12 +19,16 @@ import discord
 
 from config import (
     ALLOWED_GUILD_ID,
+    BASE_DIR,
     BOT_ACTIVITY_TEXT,
+    BOT_CONTROL_PASSWORD,
     BOT_STATUS_MODE,
     COLOR_ERROR,
     COLOR_INFO,
     COLOR_MOD,
     COLOR_SUCCESS,
+    CONTROL_FILE,
+    DATA_DIR,
     HEARTBEAT_TIMEOUT_SECONDS,
     PID_FILE,
     SERVER_NAME,
@@ -256,3 +264,124 @@ def read_bot_status(
         "online": is_alive,
         "status": str(data.get("status", BOT_STATUS_MODE)).lower(),
     }
+
+
+def verify_control_password(password: str) -> bool:
+    """Verify the dashboard activation/deactivation password."""
+    return hmac.compare_digest(password, BOT_CONTROL_PASSWORD)
+
+
+def is_bot_activated(control_file: Path = CONTROL_FILE) -> bool:
+    """Return True if the bot is enabled to run (defaults to True before first deactivation)."""
+    if not control_file.exists():
+        return True
+    try:
+        data = json.loads(control_file.read_text(encoding="utf-8"))
+        return bool(data.get("activated", True))
+    except (OSError, json.JSONDecodeError):
+        return True
+
+
+def set_bot_activated(activated: bool, control_file: Path = CONTROL_FILE) -> None:
+    """Persist whether the bot should be activated or deactivated."""
+    ensure_data_dir()
+    control_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(control_file.parent), prefix=".control_", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"activated": bool(activated), "updated_at": time.time()}, handle)
+        os.replace(tmp_path, control_file)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def resolve_python_executable(base_dir: Path = BASE_DIR) -> str:
+    """Prefer the workspace virtualenv Python so discord.py is always available."""
+    venv_python = base_dir / ".venv" / "bin" / "python"
+    if venv_python.exists():
+        return str(venv_python)
+    return sys.executable
+
+
+def is_bot_running(
+    pid_file: Path = PID_FILE,
+    status_file: Path = STATUS_FILE,
+) -> bool:
+    """Return True if the bot process is currently alive or actively online."""
+    pid = read_pid_file(pid_file)
+    if is_pid_alive(pid):
+        return True
+    return bool(read_bot_status(status_file=status_file, pid_file=pid_file).get("online", False))
+
+
+def start_bot_process(
+    base_dir: Path = BASE_DIR,
+    data_dir: Path = DATA_DIR,
+    pid_file: Path = PID_FILE,
+    control_file: Path = CONTROL_FILE,
+    status_file: Path = STATUS_FILE,
+    wait_seconds: float = 3.0,
+) -> int | None:
+    """Mark bot activated, launch bot.py in the background, and wait briefly for readiness."""
+    set_bot_activated(True, control_file=control_file)
+    existing_pid = read_pid_file(pid_file)
+    if is_pid_alive(existing_pid):
+        return existing_pid
+
+    ensure_data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    log_path = data_dir / "bot.log"
+    bot_script = base_dir / "bot.py"
+    with open(log_path, "a", encoding="utf-8") as log_handle:
+        proc = subprocess.Popen(
+            [resolve_python_executable(base_dir), str(bot_script)],
+            cwd=str(base_dir),
+            stdout=log_handle,
+            stderr=log_handle,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+    pid_file.write_text(str(proc.pid), encoding="utf-8")
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return None
+        if read_bot_status(status_file=status_file, pid_file=pid_file).get("online"):
+            break
+        time.sleep(0.2)
+    return proc.pid if proc.poll() is None else None
+
+
+def stop_bot_process(
+    pid_file: Path = PID_FILE,
+    status_file: Path = STATUS_FILE,
+    control_file: Path = CONTROL_FILE,
+    timeout_seconds: float = 5.0,
+) -> None:
+    """Deactivate and terminate the running bot process cleanly, then mark offline."""
+    set_bot_activated(False, control_file=control_file)
+    pid = read_pid_file(pid_file)
+    if is_pid_alive(pid) and pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        while time.monotonic() < deadline and is_pid_alive(pid):
+            time.sleep(0.1)
+        if is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    write_status_state(online=False, status_file=status_file, pid=0)
+    try:
+        pid_file.unlink(missing_ok=True)
+    except OSError:
+        pass
