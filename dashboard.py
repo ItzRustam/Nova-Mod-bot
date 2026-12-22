@@ -5,7 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from config import ENV_FILE, ensure_data_dir
-from utils.helpers import (
+from utils.runtime import (
     is_bot_activated,
     is_bot_running,
     read_bot_status,
@@ -20,7 +20,7 @@ def _env_stamp() -> float:
 
 
 def ensure_bot_started() -> None:
-    """Launch bot.py on initial dashboard load when activated and not yet running."""
+    """Launch bot.py on dashboard load when persisted state is Activated and bot is not running."""
     ensure_data_dir()
     if not is_bot_activated() or is_bot_running():
         return
@@ -32,7 +32,7 @@ def ensure_bot_started() -> None:
 
     st.session_state["bot_launch_attempted"] = True
     st.session_state["bot_launch_env_stamp"] = current_stamp
-    start_bot_process(wait_seconds=0.5)
+    start_bot_process(wait_seconds=6.0)
 
 
 st.set_page_config(
@@ -136,9 +136,20 @@ def render_status_card() -> None:
         unsafe_allow_html=True,
     )
 
+    running_now = is_bot_running()
+    rendered_running = st.session_state.get("rendered_bot_running")
+    if (
+        st.session_state.get("pending_action") is None
+        and rendered_running is not None
+        and running_now != rendered_running
+    ):
+        st.session_state["rendered_bot_running"] = running_now
+        st.rerun(scope="app")
+
 
 def render_bot_controls() -> None:
     bot_running = is_bot_running()
+    st.session_state["rendered_bot_running"] = bot_running
     expected_action = "deactivate" if bot_running else "activate"
 
     # Keep any open password prompt synchronized with live bot state
@@ -199,7 +210,7 @@ def render_bot_controls() -> None:
                     if pending == "deactivate":
                         stop_bot_process()
                     else:
-                        started_pid = start_bot_process(wait_seconds=3.0)
+                        started_pid = start_bot_process(wait_seconds=6.0)
                         if started_pid is None:
                             st.session_state["control_error"] = "Bot could not start. Verify DISCORD_TOKEN in .env."
                     st.rerun()
@@ -208,5 +219,6 @@ def render_bot_controls() -> None:
                 st.error(st.session_state["password_error"])
 
 
+st.session_state["rendered_bot_running"] = is_bot_running()
 render_status_card()
 render_bot_controls()

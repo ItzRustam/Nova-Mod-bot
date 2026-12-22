@@ -224,11 +224,17 @@ class DashboardSmokeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             control_file = Path(tmp) / "control.json"
-            self.assertTrue(is_bot_activated(control_file))
-            set_bot_activated(False, control_file)
-            self.assertFalse(is_bot_activated(control_file))
-            set_bot_activated(True, control_file)
-            self.assertTrue(is_bot_activated(control_file))
+            db_file = Path(tmp) / "test.db"
+            # Starts Activated by default when no state exists yet
+            self.assertTrue(is_bot_activated(control_file=control_file, db_path=db_file))
+
+            # Persisted deactivation survives fresh reads (across refreshes/restarts)
+            set_bot_activated(False, control_file=control_file, db_path=db_file)
+            self.assertFalse(is_bot_activated(control_file=control_file, db_path=db_file))
+
+            # Persisted activation survives fresh reads
+            set_bot_activated(True, control_file=control_file, db_path=db_file)
+            self.assertTrue(is_bot_activated(control_file=control_file, db_path=db_file))
 
     def test_streamlit_dashboard_toggle_requires_password_and_syncs(self) -> None:
         from unittest.mock import patch
@@ -247,14 +253,14 @@ class DashboardSmokeTests(unittest.TestCase):
             return 99999
 
         with (
-            patch("utils.helpers.is_bot_activated", side_effect=lambda: sim_state["activated"]),
-            patch("utils.helpers.is_bot_running", side_effect=lambda: sim_state["running"]),
+            patch("utils.runtime.is_bot_activated", side_effect=lambda: sim_state["activated"]),
+            patch("utils.runtime.is_bot_running", side_effect=lambda: sim_state["running"]),
             patch(
-                "utils.helpers.read_bot_status",
+                "utils.runtime.read_bot_status",
                 side_effect=lambda: {"online": sim_state["running"], "status": "dnd"},
             ),
-            patch("utils.helpers.stop_bot_process", side_effect=fake_stop) as mock_stop,
-            patch("utils.helpers.start_bot_process", side_effect=fake_start) as mock_start,
+            patch("utils.runtime.stop_bot_process", side_effect=fake_stop) as mock_stop,
+            patch("utils.runtime.start_bot_process", side_effect=fake_start) as mock_start,
         ):
             at = AppTest.from_file(dashboard_path).run()
             self.assertFalse(at.exception)
@@ -291,6 +297,73 @@ class DashboardSmokeTests(unittest.TestCase):
             mock_start.assert_called_once()
             self.assertTrue(sim_state["running"])
             self.assertEqual([b.label for b in at.button], ["Deactivate Bot"])
+
+    def test_stop_bot_process_kills_pid_even_when_pidfile_missing(self) -> None:
+        import subprocess
+        import sys
+        from utils.runtime import is_pid_alive, stop_bot_process
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pid_file = tmp_path / "bot.pid"
+            status_file = tmp_path / "status.json"
+            control_file = tmp_path / "control.json"
+            db_file = tmp_path / "test.db"
+
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                self.assertTrue(is_pid_alive(proc.pid))
+                # Record PID only in status.json (no bot.pid file)
+                write_status_state(online=True, status_file=status_file, pid=proc.pid)
+                self.assertFalse(pid_file.exists())
+
+                stop_bot_process(
+                    pid_file=pid_file,
+                    status_file=status_file,
+                    control_file=control_file,
+                    base_dir=tmp_path,
+                    db_path=db_file,
+                    timeout_seconds=2.0,
+                )
+                proc.wait(timeout=2.0)
+                self.assertFalse(is_pid_alive(proc.pid))
+                self.assertFalse(is_bot_activated(control_file=control_file, db_path=db_file))
+                state = read_bot_status(status_file=status_file, pid_file=pid_file)
+                self.assertFalse(state["online"])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    def test_dashboard_remembers_deactivated_and_activated_across_refresh(self) -> None:
+        from unittest.mock import patch
+        from streamlit.testing.v1 import AppTest
+
+        dashboard_path = str(config.BASE_DIR / "dashboard.py")
+
+        # 1. Fresh refresh when persisted state is deactivated -> stays Offline, does not auto-start
+        with (
+            patch("utils.runtime.is_bot_activated", return_value=False),
+            patch("utils.runtime.is_bot_running", return_value=False),
+            patch("utils.runtime.read_bot_status", return_value={"online": False, "status": "dnd"}),
+            patch("utils.runtime.start_bot_process") as mock_start,
+        ):
+            at_deactivated = AppTest.from_file(dashboard_path).run()
+            self.assertFalse(at_deactivated.exception)
+            mock_start.assert_not_called()
+            self.assertEqual([b.label for b in at_deactivated.button], ["Activate Bot"])
+            self.assertIn("Offline", "\n".join(m.value for m in at_deactivated.markdown))
+
+        # 2. Fresh refresh when persisted state is activated -> auto-starts if not yet running
+        with (
+            patch("utils.runtime.is_bot_activated", return_value=True),
+            patch("utils.runtime.is_bot_running", return_value=False),
+            patch("utils.runtime.read_bot_status", return_value={"online": False, "status": "dnd"}),
+            patch("utils.runtime.start_bot_process", return_value=12345) as mock_start,
+        ):
+            at_activated = AppTest.from_file(dashboard_path).run()
+            self.assertFalse(at_activated.exception)
+            mock_start.assert_called_once()
 
 
 if __name__ == "__main__":

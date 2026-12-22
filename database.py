@@ -102,6 +102,12 @@ class ModerationDatabase:
                     target_id INTEGER NOT NULL,
                     PRIMARY KEY (guild_id, target_type, target_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS app_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             self._conn.execute(
