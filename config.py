@@ -11,7 +11,11 @@ DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "moderation.db"
 STATUS_FILE = DATA_DIR / "status.json"
 PID_FILE = DATA_DIR / "bot.pid"
+CONTROL_FILE = DATA_DIR / "control.json"
 ENV_FILE = BASE_DIR / ".env"
+
+# Dashboard activation/deactivation password
+BOT_CONTROL_PASSWORD: str = "Kars6769_Nova"
 
 # Locked server identity
 ALLOWED_GUILD_ID: int = 1584514872312602767
