@@ -27,7 +27,7 @@ from config import (
     get_discord_token,
 )
 from database import ModerationDatabase
-from utils.helpers import build_embed, is_allowed_guild, write_status_state
+from utils.helpers import build_embed, is_allowed_guild, is_bot_activated, write_status_state
 
 ensure_data_dir()
 
@@ -122,6 +122,12 @@ class NovaModBot(commands.Bot):
 
     @tasks.loop(seconds=HEARTBEAT_INTERVAL_SECONDS)
     async def heartbeat_loop(self) -> None:
+        if not is_bot_activated():
+            logger.info("Bot deactivated via dashboard; shutting down.")
+            await self.close()
+            return
+        if not PID_FILE.exists():
+            _write_pid()
         if self.is_ready() and not self.is_closed():
             write_status_state(online=True, pid=os.getpid())
 
