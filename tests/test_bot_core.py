@@ -23,8 +23,11 @@ from utils.helpers import (
     check_target_hierarchy,
     format_duration,
     is_allowed_guild,
+    is_bot_activated,
     parse_duration,
     read_bot_status,
+    set_bot_activated,
+    verify_control_password,
     write_status_state,
 )
 
@@ -214,36 +217,80 @@ class BotSingleGuildAndExtensionsTests(unittest.TestCase):
 
 
 class DashboardSmokeTests(unittest.TestCase):
-    def test_streamlit_dashboard_renders_online_offline_and_dnd(self) -> None:
+    def test_password_and_activation_helpers(self) -> None:
+        self.assertTrue(verify_control_password("Kars6769_Nova"))
+        self.assertFalse(verify_control_password("wrong"))
+        self.assertFalse(verify_control_password(""))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            control_file = Path(tmp) / "control.json"
+            self.assertTrue(is_bot_activated(control_file))
+            set_bot_activated(False, control_file)
+            self.assertFalse(is_bot_activated(control_file))
+            set_bot_activated(True, control_file)
+            self.assertTrue(is_bot_activated(control_file))
+
+    def test_streamlit_dashboard_toggle_requires_password_and_syncs(self) -> None:
         from unittest.mock import patch
         from streamlit.testing.v1 import AppTest
 
         dashboard_path = str(config.BASE_DIR / "dashboard.py")
+        sim_state = {"running": True, "activated": True}
+
+        def fake_stop() -> None:
+            sim_state["activated"] = False
+            sim_state["running"] = False
+
+        def fake_start(**_kwargs: object) -> int:
+            sim_state["activated"] = True
+            sim_state["running"] = True
+            return 99999
 
         with (
-            patch("subprocess.Popen") as mock_popen,
-            patch("utils.helpers.is_pid_alive", return_value=False),
-            patch("utils.helpers.read_bot_status", return_value={"online": True, "status": "dnd"}),
+            patch("utils.helpers.is_bot_activated", side_effect=lambda: sim_state["activated"]),
+            patch("utils.helpers.is_bot_running", side_effect=lambda: sim_state["running"]),
+            patch(
+                "utils.helpers.read_bot_status",
+                side_effect=lambda: {"online": sim_state["running"], "status": "dnd"},
+            ),
+            patch("utils.helpers.stop_bot_process", side_effect=fake_stop) as mock_stop,
+            patch("utils.helpers.start_bot_process", side_effect=fake_start) as mock_start,
         ):
             at = AppTest.from_file(dashboard_path).run()
             self.assertFalse(at.exception)
-            mock_popen.assert_called_once()
             rendered = "\n".join(m.value for m in at.markdown)
             self.assertIn("Online", rendered)
             self.assertIn("DND", rendered)
-            self.assertNotIn("Offline", rendered)
+            self.assertEqual([b.label for b in at.button], ["Deactivate Bot"])
 
-        with (
-            patch("subprocess.Popen"),
-            patch("utils.helpers.is_pid_alive", return_value=True),
-            patch("utils.helpers.read_bot_status", return_value={"online": False, "status": "dnd"}),
-        ):
-            at_off = AppTest.from_file(dashboard_path).run()
-            self.assertFalse(at_off.exception)
-            rendered_off = "\n".join(m.value for m in at_off.markdown)
+            # Click Deactivate Bot -> password prompt appears
+            at.button[0].click().run()
+            self.assertEqual(len(at.text_input), 1)
+
+            # Wrong password must NOT deactivate
+            at.text_input[0].input("wrong_pass")
+            at.button[1].click().run()  # Confirm Deactivate Bot
+            mock_stop.assert_not_called()
+            self.assertTrue(sim_state["running"])
+            self.assertTrue(any("Incorrect password" in e.value for e in at.error))
+
+            # Correct password deactivates first, then Activate Bot button appears
+            at.text_input[0].input("Kars6769_Nova")
+            at.button[1].click().run()
+            mock_stop.assert_called_once()
+            self.assertFalse(sim_state["running"])
+            rendered_off = "\n".join(m.value for m in at.markdown)
             self.assertIn("Offline", rendered_off)
-            self.assertIn("DND", rendered_off)
-            self.assertNotIn("Online", rendered_off)
+            self.assertEqual([b.label for b in at.button], ["Activate Bot"])
+
+            # Click Activate Bot -> demands password again
+            at.button[0].click().run()
+            self.assertEqual(len(at.text_input), 1)
+            at.text_input[0].input("Kars6769_Nova")
+            at.button[1].click().run()
+            mock_start.assert_called_once()
+            self.assertTrue(sim_state["running"])
+            self.assertEqual([b.label for b in at.button], ["Deactivate Bot"])
 
 
 if __name__ == "__main__":

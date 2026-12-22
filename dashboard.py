@@ -1,25 +1,18 @@
-"""Minimal Streamlit status dashboard that also launches the Discord moderation bot."""
+"""Minimal Streamlit status dashboard with password-protected bot activation control."""
 
 from __future__ import annotations
 
-import subprocess
-import sys
-from pathlib import Path
-
 import streamlit as st
 
-from config import BASE_DIR, DATA_DIR, ENV_FILE, PID_FILE, ensure_data_dir
-from utils.helpers import is_pid_alive, read_bot_status, read_pid_file
-
-BOT_SCRIPT = BASE_DIR / "bot.py"
-
-
-def _resolve_python_executable() -> str:
-    """Prefer the workspace virtualenv Python so discord.py is always available."""
-    venv_python = BASE_DIR / ".venv" / "bin" / "python"
-    if venv_python.exists():
-        return str(venv_python)
-    return sys.executable
+from config import ENV_FILE, ensure_data_dir
+from utils.helpers import (
+    is_bot_activated,
+    is_bot_running,
+    read_bot_status,
+    start_bot_process,
+    stop_bot_process,
+    verify_control_password,
+)
 
 
 def _env_stamp() -> float:
@@ -27,10 +20,9 @@ def _env_stamp() -> float:
 
 
 def ensure_bot_started() -> None:
-    """Launch bot.py in the background when the dashboard opens if not already running."""
+    """Launch bot.py on initial dashboard load when activated and not yet running."""
     ensure_data_dir()
-    pid = read_pid_file(PID_FILE)
-    if is_pid_alive(pid):
+    if not is_bot_activated() or is_bot_running():
         return
 
     current_stamp = _env_stamp()
@@ -40,17 +32,7 @@ def ensure_bot_started() -> None:
 
     st.session_state["bot_launch_attempted"] = True
     st.session_state["bot_launch_env_stamp"] = current_stamp
-
-    log_path = DATA_DIR / "bot.log"
-    with open(log_path, "a", encoding="utf-8") as log_handle:
-        subprocess.Popen(
-            [_resolve_python_executable(), str(BOT_SCRIPT)],
-            cwd=str(BASE_DIR),
-            stdout=log_handle,
-            stderr=log_handle,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+    start_bot_process(wait_seconds=0.5)
 
 
 st.set_page_config(
@@ -69,7 +51,7 @@ st.markdown(
         }
         .status-card {
             max-width: 360px;
-            margin: 12vh auto 0 auto;
+            margin: 10vh auto 1rem auto;
             padding: 2rem 2.25rem;
             border-radius: 16px;
             background: #161b22;
@@ -155,4 +137,76 @@ def render_status_card() -> None:
     )
 
 
+def render_bot_controls() -> None:
+    bot_running = is_bot_running()
+    expected_action = "deactivate" if bot_running else "activate"
+
+    # Keep any open password prompt synchronized with live bot state
+    pending = st.session_state.get("pending_action")
+    if pending is not None and pending != expected_action:
+        st.session_state["pending_action"] = None
+        pending = None
+
+    _, center_col, _ = st.columns([1, 2, 1])
+    with center_col:
+        if bot_running:
+            if st.button("Deactivate Bot", key="btn_deactivate", use_container_width=True, type="primary"):
+                st.session_state["pending_action"] = "deactivate"
+                st.session_state.pop("password_error", None)
+                st.session_state.pop("control_error", None)
+                st.rerun()
+        else:
+            if st.button("Activate Bot", key="btn_activate", use_container_width=True, type="primary"):
+                st.session_state["pending_action"] = "activate"
+                st.session_state.pop("password_error", None)
+                st.session_state.pop("control_error", None)
+                st.rerun()
+
+        if st.session_state.get("control_error"):
+            st.error(st.session_state["control_error"])
+
+        pending = st.session_state.get("pending_action")
+        if pending in {"activate", "deactivate"}:
+            action_label = "Deactivate Bot" if pending == "deactivate" else "Activate Bot"
+            with st.form("password_confirm_form", clear_on_submit=True):
+                entered_password = st.text_input(
+                    f"Enter password to {pending} bot",
+                    type="password",
+                    key="control_password_input",
+                )
+                col_confirm, col_cancel = st.columns(2)
+                confirm = col_confirm.form_submit_button(
+                    f"Confirm {action_label}",
+                    use_container_width=True,
+                )
+                cancel = col_cancel.form_submit_button(
+                    "Cancel",
+                    use_container_width=True,
+                )
+
+                if cancel:
+                    st.session_state["pending_action"] = None
+                    st.session_state.pop("password_error", None)
+                    st.rerun()
+
+                if confirm:
+                    if not verify_control_password(entered_password):
+                        st.session_state["password_error"] = "Incorrect password."
+                        st.rerun()
+
+                    st.session_state["pending_action"] = None
+                    st.session_state.pop("password_error", None)
+                    if pending == "deactivate":
+                        stop_bot_process()
+                    else:
+                        started_pid = start_bot_process(wait_seconds=3.0)
+                        if started_pid is None:
+                            st.session_state["control_error"] = "Bot could not start. Verify DISCORD_TOKEN in .env."
+                    st.rerun()
+
+            if st.session_state.get("password_error"):
+                st.error(st.session_state["password_error"])
+
+
 render_status_card()
+render_bot_controls()
